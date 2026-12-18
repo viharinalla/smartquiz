@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>CS QuizLab</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script>tailwind.config={darkMode:'class'}</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.7/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const {useState,useEffect,useRef}=React;
+
+/* ---------- UI helpers ---------- */
+const chip=on=>`rounded-full px-4 py-2 text-sm font-medium ring-1 transition ${on?'bg-indigo-500 text-white ring-indigo-500':'bg-slate-100 text-slate-600 ring-slate-300 hover:ring-indigo-400 dark:bg-slate-800 dark:text-slate-300 dark:ring-slate-700'}`;
+const card='rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900';
+const btn='rounded-xl bg-indigo-500 px-5 py-3 font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-40';
+const input='w-full rounded-lg border border-slate-300 bg-transparent px-3 py-2 font-mono text-sm dark:border-slate-700';
+const banner='mb-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-600 dark:text-amber-300';
+const Badge=({l})=><span className={`rounded-md px-2 py-1 font-mono text-xs font-semibold ring-1 ${LEVELS[l].cls}`}>{LEVELS[l].name}</span>;
+const KW=new Set('public private protected static void int long char float double boolean class new return if else for while do break continue import def in range lambda yield with as try catch except finally null None True False true false struct sizeof include String self this throw throws final switch case extends implements synchronized volatile unsigned const typedef print printf malloc free'.split(' '));
+function Code({code}){
+  const re=/(\/\/.*|#.*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_]\w*\b)/g;
+  const out=[];let last=0,m;
+  while((m=re.exec(code))){
+    if(m.index>last)out.push(code.slice(last,m.index));
+    const t=m[0];
+    const cls=m[1]?(/^["']/.test(t)?'text-emerald-400':'text-slate-500 italic'):m[2]?'text-amber-400':KW.has(t)?'text-indigo-400':/^[A-Z]/.test(t)?'text-sky-300':'';
+    out.push(cls?<span key={m.index} className={cls}>{t}</span>:t);
+    last=m.index+t.length;
+  }
+  out.push(code.slice(last));
+  return <pre className="overflow-x-auto rounded-xl bg-slate-950 p-4 font-mono text-sm leading-relaxed text-slate-200 ring-1 ring-slate-800"><code>{out}</code></pre>;
+}
+
+/* ---------- constants ---------- */
+const SUBJECTS={Java:{label:'Java'},Python:{label:'Python'},DS:{label:'Data Structures'},ADS:{label:'Advanced DS'},C:{label:'C Programming'},OS:{label:'Operating Systems'}};
+const ALL=Object.keys(SUBJECTS);
+const LEVELS=[
+  {name:'Easy',cls:'bg-emerald-500/15 text-emerald-500 ring-emerald-500/40'},
+  {name:'Medium',cls:'bg-amber-500/15 text-amber-500 ring-amber-500/40'},
+  {name:'Hard',cls:'bg-red-500/15 text-red-500 ring-red-500/40'},
+];
+const TOTAL=30;
+
+/* ---------- API (Supabase Edge Function "quiz-api") ---------- */
+const deviceId=()=>{let d=localStorage.getItem('qz_device');if(!d){d=crypto.randomUUID();localStorage.setItem('qz_device',d);}return d;};
+async function api(action,body={}){
+  const url=(localStorage.getItem('qz_url')||'').trim().replace(/\/$/,''),key=(localStorage.getItem('qz_key')||'').trim();
+  if(!url||!key)throw new Error('not_configured');
+  const ctrl=new AbortController(),t=setTimeout(()=>ctrl.abort(),90000);
+  try{
+    const r=await fetch(`${url}/functions/v1/quiz-api`,{method:'POST',signal:ctrl.signal,headers:{'Content-Type':'application/json',apikey:key,Authorization:`Bearer ${key}`},body:JSON.stringify({action,...body})});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok||j.error)throw new Error(j.error||`HTTP ${r.status}`);
+    return j;
+  }catch(e){throw e.name==='AbortError'?new Error('The request timed out.'):e;}
+  finally{clearTimeout(t);}
+}
+async function apiRetry(action,body,n=3){
+  for(let i=0;;i++){
+    try{return await api(action,body);}
+    catch(e){if(i>=n-1||['not_configured','unauthorized'].includes(e.message))throw e;await new Promise(r=>setTimeout(r,1000*(i+1)));}
+  }
+}
+
+/* ---------- components ---------- */
+class Boundary extends React.Component{
+  constructor(p){super(p);this.state={e:null};}
+  static getDerivedStateFromError(e){return{e};}
+  render(){return this.state.e?<div className="mx-auto max-w-md p-10 text-center"><p className="mb-4 font-semibold">Something went wrong.</p><button className={btn} onClick={()=>{localStorage.removeItem('qz_quiz');location.reload();}}>Reset and reload</button></div>:this.props.children;}
+}
+function Settings({onClose,onSaved}){
+  const [u,setU]=useState(localStorage.getItem('qz_url')||'');
+  const [k,setK]=useState(localStorage.getItem('qz_key')||'');
+  function save(){localStorage.setItem('qz_url',u.trim());localStorage.setItem('qz_key',k.trim());onSaved();onClose();}
+  return <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
+    <div className={`${card} w-full max-w-md space-y-3`} onClick={e=>e.stopPropagation()}>
+      <h2 className="text-lg font-semibold">Supabase connection</h2>
+      <p className="text-sm text-slate-500 dark:text-slate-400">Enter your project URL and anon key. Questions, answers and reports live on the server; the LLM key and admin password are Supabase secrets, never stored here.</p>
+      <input className={input} placeholder="https://your-project.supabase.co" value={u} onChange={e=>setU(e.target.value)}/>
+      <input className={input} placeholder="Supabase anon key" value={k} onChange={e=>setK(e.target.value)}/>
+      <div className="flex justify-end gap-2"><button className="px-4 py-2 text-sm" onClick={onClose}>Cancel</button><button className={btn} onClick={save}>Save connection</button></div>
+    </div></div>;
+}
+const loadQ=()=>{try{return JSON.parse(localStorage.getItem('qz_quiz'))||{};}catch{return {};}};
+const lvOf=i=>i<10?0:i<20?1:2;
+
+function Quiz({configured,openSettings}){
+  const [S]=useState(loadQ);
+  const [stage,setStage]=useState(S.stage||'welcome');
+  const [name,setName]=useState(S.name||'');
+  const [email,setEmail]=useState(S.email||'');
+  const [sessionId,setSessionId]=useState(S.sessionId||'');
+  const [cur,setCur]=useState(S.cur||0);
+  const [answers,setAnswers]=useState(S.answers||{});
+  const [marked,setMarked]=useState(S.marked||{});
+  const [attemptId,setAttemptId]=useState(S.attemptId||'');
+  const [qs,setQs]=useState(()=>Array(TOTAL).fill(null));
+  const [loadErr,setLoadErr]=useState('');
+  const [retry,setRetry]=useState(0);
+  const [busy,setBusy]=useState(false);
+  const [err,setErr]=useState('');
+  const [confirm,setConfirm]=useState(false);
+  const [status,setStatus]=useState(null);
+  const [end,setEnd]=useState(0);
+  const [,setTick]=useState(0);
+  const qsRef=useRef(qs);qsRef.current=qs;
+
+  useEffect(()=>{localStorage.setItem('qz_quiz',JSON.stringify({stage,name,email,sessionId,cur,answers,marked,attemptId}));},[stage,name,email,sessionId,cur,answers,marked,attemptId]);
+
+  useEffect(()=>{ // load all 30 questions in the background, 3 at a time (server returns stored ones after a refresh)
+    if(stage!=='quiz'||!sessionId)return;
+    let dead=false,next=0;setLoadErr('');
+    const worker=async()=>{
+      while(!dead){
+        const i=next++;if(i>=TOTAL)return;
+        if(qsRef.current[i])continue;
+        try{const q=await apiRetry('question',{sessionId,idx:i});if(dead)return;setQs(p=>{const c=[...p];c[i]=q;return c;});}
+        catch(e){if(!dead)setLoadErr(e.message);}
+      }
+    };
+    Promise.all([worker(),worker(),worker()]);
+    return()=>{dead=true;};
+  },[stage,sessionId,retry]);
+
+  useEffect(()=>{ // poll report status after submission
+    if(stage!=='submitted'||!attemptId)return;
+    let dead=false;
+    const poll=async()=>{try{const s=await api('status',{attemptId});if(dead)return;setStatus(s);if(s.status!=='ready')setEnd(Date.now()+s.remainingMs);}catch{}};
+    poll();const id=setInterval(poll,5000);const t=setInterval(()=>setTick(x=>x+1),1000);
+    return()=>{dead=true;clearInterval(id);clearInterval(t);};
+  },[stage,attemptId]);
+
+  useEffect(()=>{ // keyboard: A-D / 1-4 select, arrows navigate
+    const h=e=>{
+      if(stage!=='quiz'||confirm||e.target.tagName==='INPUT')return;
+      const c='abcd'.indexOf(e.key.toLowerCase()),d=['1','2','3','4'].indexOf(e.key),v=e.key.length===1&&c>=0?c:d;
+      if(v>=0&&qs[cur])setAnswers(a=>({...a,[cur]:'ABCD'[v]}));
+      if(e.key==='ArrowRight')setCur(x=>Math.min(TOTAL-1,x+1));
+      if(e.key==='ArrowLeft')setCur(x=>Math.max(0,x-1));
+    };
+    window.addEventListener('keydown',h);return()=>window.removeEventListener('keydown',h);
+  });
+
+  async function start(){
+    setErr('');
+    if(name.trim().length<2)return setErr('Enter your full name.');
+    if(email.trim()&&!/^\S+@\S+\.\S+$/.test(email.trim()))return setErr('Enter a valid email address.');
+    setBusy(true);
+    try{
+      const r=await apiRetry('start',{name:name.trim(),email:email.trim(),deviceId:deviceId()});
+      setQs(Array(TOTAL).fill(null));setSessionId(r.sessionId);setAnswers({});setMarked({});setCur(0);setAttemptId('');setStatus(null);setStage('quiz');
+    }catch(e){setErr(e.message==='not_configured'?'Open Settings and enter your Supabase URL and anon key first.':`Could not start the quiz: ${e.message}`);}
+    setBusy(false);
+  }
+  async function submit(){
+    setBusy(true);setErr('');
+    try{const r=await apiRetry('submit',{sessionId,answers});setAttemptId(r.attemptId);setEnd(Date.now()+r.remainingMs);setStatus(null);setConfirm(false);setStage('submitted');}
+    catch(e){setErr(e.message);}
+    setBusy(false);
+  }
+  function reset(){setStage('welcome');setSessionId('');setAttemptId('');setAnswers({});setMarked({});setStatus(null);setCur(0);setErr('');}
+
+  const loaded=qs.filter(Boolean).length,nAns=Object.keys(answers).length,nMark=Object.values(marked).filter(Boolean).length;
+
+  if(stage==='welcome')return <div className="mx-auto max-w-2xl space-y-6">
+    <div><h1 className="text-3xl font-bold">30 questions. 6 subjects. No peeking.</h1>
+      <p className="mt-2 text-slate-500 dark:text-slate-400">You get 30 unique questions across Java, Python, Data Structures, Advanced Data Structures, C and Operating Systems. Questions 1–10 are Easy, 11–20 Medium, 21–30 Hard. Move freely, change answers and mark questions for review. Nothing is revealed until you submit, and your PDF report with every answer and explanation is ready 5 minutes later.</p></div>
+    {!configured&&<div className={banner}>Connect your Supabase project first. <button className="font-semibold underline" onClick={openSettings}>Open settings</button></div>}
+    <section className={`${card} space-y-3`}>
+      <div><label className="mb-1 block text-sm font-semibold">Full name</label><input className={input} value={name} onChange={e=>setName(e.target.value)} placeholder="e.g. Vihari"/></div>
+      <div><label className="mb-1 block text-sm font-semibold">Email (your PDF report is sent here)</label><input className={input} type="email" value={email} onChange={e=>setEmail(e.target.value)} placeholder="you@example.com"/></div>
+      {err&&<p className="text-sm text-red-500">{err}</p>}
+    </section>
+    <button className={`${btn} w-full py-4 text-lg`} disabled={busy} onClick={start}>{busy?'Preparing your quiz…':'Start 30-Question Quiz'}</button>
+  </div>;
+
+  if(stage==='submitted'){
+    const ready=status&&status.status==='ready',secs=Math.max(0,Math.ceil((end-Date.now())/1000));
+    return <div className="mx-auto max-w-2xl space-y-4">
+      <div className={`${card} space-y-4 text-center`}>
+        <h1 className="text-2xl font-bold">{ready?'Your report is ready':'Quiz submitted successfully!'}</h1>
+        {!ready&&status?.status!=='deleted'&&<>
+          <p className="text-slate-600 dark:text-slate-300">Your detailed PDF report with correct and wrong answers will be generated and available/sent in 5 minutes.</p>
+          {secs>0?<p className="font-mono text-5xl font-bold" aria-live="polite">{String(Math.floor(secs/60)).padStart(2,'0')}:{String(secs%60).padStart(2,'0')}</p>:<p className="animate-pulse font-mono">Generating your report…</p>}
+          <p className="text-sm text-slate-500">Keep this page open to unlock the download button when the timer ends.{email?` A link will also be emailed to ${email}.`:''}</p></>}
+        {status?.status==='deleted'&&<p>This report was removed by the author.</p>}
+        {ready&&<>
+          <p className="font-mono text-4xl font-bold">{status.score} / {TOTAL} <span className="text-lg text-slate-500">({Math.round(status.score/TOTAL*100)}%)</span></p>
+          <div className="space-y-2 text-left">{ALL.map(s=>{const b=status.breakdown[s]||{c:0,t:0};return <div key={s}><div className="flex justify-between text-sm"><span>{SUBJECTS[s].label}</span><span className="font-mono">{b.c}/{b.t}</span></div><div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800"><div className="h-full rounded-full bg-indigo-500" style={{width:`${b.t?b.c/b.t*100:0}%`}}/></div></div>;})}</div>
+          <a className={`${btn} inline-block`} href={status.url} target="_blank" rel="noreferrer">Download PDF report</a></>}
+      </div>
+      <button className="text-sm text-indigo-500" onClick={reset}>Start a new quiz</button>
+    </div>;
+  }
+
+  const q=qs[cur],lv=lvOf(cur);
+  return <div>
+    {confirm&&<div className="fixed inset-0 z-20 flex items-center justify-center bg-black/60 p-4" onClick={()=>!busy&&setConfirm(false)}>
+      <div className={`${card} w-full max-w-sm space-y-3`} onClick={e=>e.stopPropagation()}>
+        <h2 className="text-lg font-semibold">Submit your quiz?</h2>
+        <p className="font-mono text-sm">Answered: {nAns} · Unanswered: {TOTAL-nAns} · Marked: {nMark}</p>
+        <p className="text-sm text-slate-500">You cannot change answers after submitting. Unanswered questions count as wrong.</p>
+        {err&&<p className="text-sm text-red-500">{err}</p>}
+        <div className="flex justify-end gap-2"><button className="px-4 py-2 text-sm" disabled={busy} onClick={()=>setConfirm(false)}>Keep reviewing</button><button className={btn} disabled={busy} onClick={submit}>{busy?'Submitting…':'Submit now'}</button></div>
+      </div></div>}
+    {loadErr&&<div className={banner}>Some questions did not load: {loadErr}. <button className="font-semibold underline" onClick={()=>setRetry(r=>r+1)}>Retry loading</button></div>}
+    <div className={`${card} flex flex-wrap items-center gap-x-3 gap-y-2 text-sm`}>
+      {q?<><span className="font-semibold">{SUBJECTS[q.subject].label}</span><span className="rounded-md bg-slate-100 px-2 py-1 dark:bg-slate-800">{q.topic}</span></>:<span className="text-slate-500">Loading…</span>}
+      <Badge l={lv}/>
+      <span className="ml-auto font-mono">Answered {nAns}/{TOTAL}</span>
+      <span className="font-mono font-semibold">{cur+1} / {TOTAL}</span>
+    </div>
+    <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800"><div className="h-full bg-indigo-500 transition-all" style={{width:`${nAns/TOTAL*100}%`}}/></div>
+    <div className="mt-4 grid gap-4 md:grid-cols-[1fr_17rem]">
+      <div className={`${card} space-y-4`}>
+        {!q?<div className="animate-pulse space-y-3" aria-label="Loading question"><div className="h-5 w-3/4 rounded bg-slate-200 dark:bg-slate-800"/><div className="h-24 rounded bg-slate-200 dark:bg-slate-800"/>{[0,1,2,3].map(i=><div key={i} className="h-12 rounded-xl bg-slate-200 dark:bg-slate-800"/>)}</div>:<>
+          <p className="text-lg font-medium">{q.question_text}</p>
+          {q.code_snippet&&<Code code={q.code_snippet}/>}
+          <div className="grid gap-2">{q.options.map((o,i)=>{const on=answers[cur]==='ABCD'[i];
+            return <button key={i} onClick={()=>setAnswers(a=>({...a,[cur]:'ABCD'[i]}))} className={`flex w-full items-start rounded-xl border px-4 py-3 text-left transition ${on?'border-indigo-500 bg-indigo-500/10':'border-slate-300 hover:border-indigo-400 dark:border-slate-700'}`}><span className={`mr-3 rounded px-1.5 font-mono ${on?'bg-indigo-500 text-white':'bg-slate-100 text-slate-500 dark:bg-slate-800'}`}>{'ABCD'[i]}</span><span className="whitespace-pre-wrap">{o}</span></button>;})}</div>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button className="rounded-lg px-3 py-2 text-sm ring-1 ring-slate-300 disabled:opacity-40 dark:ring-slate-700" disabled={cur===0} onClick={()=>setCur(cur-1)}>Previous</button>
+            <button className="rounded-lg px-3 py-2 text-sm ring-1 ring-slate-300 disabled:opacity-40 dark:ring-slate-700" disabled={cur===TOTAL-1} onClick={()=>setCur(cur+1)}>Next</button>
+            <button className={`rounded-lg px-3 py-2 text-sm ring-1 ${marked[cur]?'bg-amber-500 text-black ring-amber-500':'ring-slate-300 dark:ring-slate-700'}`} onClick={()=>setMarked(m=>({...m,[cur]:!m[cur]}))}>{marked[cur]?'Marked for review':'Mark for review'}</button>
+            {answers[cur]&&<button className="px-2 text-sm text-slate-500 underline" onClick={()=>setAnswers(a=>{const c={...a};delete c[cur];return c;})}>Clear answer</button>}
+          </div>
+          <p className="text-xs text-slate-500">Shortcuts: A–D or 1–4 to answer, ← → to move.</p>
+        </>}
+      </div>
+      <aside className={`${card} h-fit space-y-3`}>
+        <h2 className="font-semibold">Question palette</h2>
+        <div className="grid grid-cols-6 gap-1.5 md:grid-cols-5">{Array.from({length:TOTAL},(_,i)=>{
+          const a=answers[i],m=marked[i];
+          const c=m?'bg-amber-500 text-black':a?'bg-indigo-500 text-white':'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300';
+          return <button key={i} onClick={()=>setCur(i)} className={`rounded-md py-1.5 font-mono text-sm ${c} ${i===cur?'ring-2 ring-slate-900 dark:ring-white':''} ${a&&m?'underline':''}`} aria-label={`Question ${i+1}`}>{i+1}</button>;})}</div>
+        <div className="space-y-1 text-xs text-slate-500">
+          <p><span className="mr-1 inline-block h-3 w-3 rounded bg-indigo-500 align-middle"/>Answered ({nAns})</p>
+          <p><span className="mr-1 inline-block h-3 w-3 rounded bg-slate-300 align-middle dark:bg-slate-700"/>Unanswered ({TOTAL-nAns})</p>
+          <p><span className="mr-1 inline-block h-3 w-3 rounded bg-amber-500 align-middle"/>Marked for review ({nMark})</p>
+        </div>
+        <button className={`${btn} w-full`} disabled={loaded<TOTAL} onClick={()=>{setErr('');setConfirm(true);}}>{loaded<TOTAL?`Loading questions ${loaded}/${TOTAL}`:'Submit Quiz'}</button>
+      </aside>
+    </div>
+  </div>;
+}
+
+function Admin(){
+  const [pw,setPw]=useState(sessionStorage.getItem('qz_admin')||'');
+  const [input,setInput]=useState('');
+  const [data,setData]=useState(null);
+  const [err,setErr]=useState('');
+  const [del,setDel]=useState(null);
+  const [busy,setBusy]=useState(false);
+  async function load(p=pw){
+    setErr('');
+    try{setData(await api('admin_list',{password:p}));sessionStorage.setItem('qz_admin',p);setPw(p);}
+    catch(e){setErr(e.message==='unauthorized'?'Incorrect password.':e.message==='not_configured'?'Connect Supabase in Settings first.':e.message);setData(null);sessionStorage.removeItem('qz_admin');}
+  }
+  useEffect(()=>{if(pw)load(pw);},[]);
+  async function openPdf(id,kind){try{const r=await api('admin_pdf',{password:pw,attemptId:id});window.open(kind==='view'?r.view:r.download,'_blank');}catch(e){setErr(e.message);}}
+  async function remove(){setBusy(true);try{await api('admin_delete',{password:pw,attemptId:del.id});setDel(null);await load();}catch(e){setErr(e.message);}setBusy(false);}
+  if(!data)return <div className="mx-auto max-w-sm space-y-3"><h1 className="text-2xl font-bold">Author dashboard</h1>
+    <input className={input} type="password" placeholder="Admin password" value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>e.key==='Enter'&&load(input)}/>
+    {err&&<p className="text-sm text-red-500">{err}</p>}
+    <button className={btn} onClick={()=>load(input)}>Sign in</button></div>;
+  return <div className="space-y-4">
+    {del&&<div className="fixed inset-0 z-20 flex items-center justify-center bg-black/60 p-4" onClick={()=>!busy&&setDel(null)}><div className={`${card} w-full max-w-sm space-y-3`} onClick={e=>e.stopPropagation()}>
+      <h2 className="text-lg font-semibold">Delete this report?</h2>
+      <p className="text-sm text-slate-500">This permanently removes the PDF for {del.name} from storage and deletes its report record. It cannot be undone.</p>
+      <div className="flex justify-end gap-2"><button className="px-4 py-2 text-sm" disabled={busy} onClick={()=>setDel(null)}>Cancel</button><button className="rounded-xl bg-red-500 px-5 py-3 font-semibold text-white disabled:opacity-40" disabled={busy} onClick={remove}>{busy?'Deleting…':'Delete report'}</button></div></div></div>}
+    <div className="flex flex-wrap items-center justify-between gap-2"><h1 className="text-2xl font-bold">Author dashboard</h1>
+      <div className="flex gap-2"><button className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-slate-300 dark:ring-slate-700" onClick={()=>load()}>Refresh</button><button className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-slate-300 dark:ring-slate-700" onClick={()=>{sessionStorage.removeItem('qz_admin');setPw('');setData(null);}}>Sign out</button></div></div>
+    {err&&<p className="text-sm text-red-500">{err}</p>}
+    <div className="grid grid-cols-2 gap-3"><div className={card}><p className="text-sm text-slate-500">Unique questions generated</p><p className="font-mono text-2xl font-bold">{data.uniqueQuestions}</p></div><div className={card}><p className="text-sm text-slate-500">Completed attempts</p><p className="font-mono text-2xl font-bold">{data.attempts.length}</p></div></div>
+    <div className={`${card} overflow-x-auto p-0`}><table className="w-full min-w-[760px] text-left text-sm">
+      <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800"><tr>{['User','Email','Score','Date','Subjects','Device ID','Report',''].map(h=><th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
+      <tbody>{data.attempts.map(a=><tr key={a.id} className="border-b border-slate-100 align-top dark:border-slate-800/60">
+        <td className="px-3 py-2">{a.name}</td><td className="px-3 py-2">{a.email||'-'}</td><td className="px-3 py-2 font-mono">{a.score}/{TOTAL}</td>
+        <td className="px-3 py-2 whitespace-nowrap">{new Date(a.submitted_at).toLocaleString()}</td>
+        <td className="px-3 py-2 font-mono text-xs">{ALL.map(s=>`${s} ${(a.breakdown[s]||{c:0}).c}/${(a.breakdown[s]||{t:0}).t}`).join(' · ')}</td>
+        <td className="px-3 py-2 font-mono text-xs" title={a.device_id}>{a.device_id.slice(0,8)}…</td>
+        <td className="px-3 py-2">{a.pdf_status}</td>
+        <td className="px-3 py-2 whitespace-nowrap">{a.pdf_status==='ready'&&<><button className="mr-3 text-indigo-500" onClick={()=>openPdf(a.id,'view')}>Preview</button><button className="mr-3 text-indigo-500" onClick={()=>openPdf(a.id,'dl')}>Download</button><button className="text-red-500" onClick={()=>setDel(a)}>Delete</button></>}</td>
+      </tr>)}{!data.attempts.length&&<tr><td colSpan="8" className="px-3 py-6 text-center text-slate-500">No attempts yet.</td></tr>}</tbody></table></div>
+  </div>;
+}
+
+function App(){
+  const [dark,setDark]=useState(()=>localStorage.getItem('qz_theme')!=='light');
+  useEffect(()=>{document.documentElement.classList.toggle('dark',dark);localStorage.setItem('qz_theme',dark?'dark':'light');},[dark]);
+  const [route,setRoute]=useState(location.hash);
+  useEffect(()=>{const h=()=>setRoute(location.hash);window.addEventListener('hashchange',h);return()=>window.removeEventListener('hashchange',h);},[]);
+  const [showSet,setShowSet]=useState(false);
+  const [,setCfg]=useState(0);
+  const configured=!!(localStorage.getItem('qz_url')&&localStorage.getItem('qz_key'));
+  const admin=route.startsWith('#/admin');
+  return <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    {showSet&&<Settings onClose={()=>setShowSet(false)} onSaved={()=>setCfg(x=>x+1)}/>}
+    <header className="mx-auto flex max-w-6xl items-center justify-between px-4 py-5">
+      <a href="#/" className="font-mono text-lg font-bold">CS<span className="text-indigo-500">QuizLab</span></a>
+      <div className="flex items-center gap-2">
+        <a href={admin?'#/':'#/admin'} className="px-2 text-sm text-slate-500">{admin?'Back to quiz':'Author'}</a>
+        <button onClick={()=>setShowSet(true)} className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-slate-300 dark:ring-slate-700">Settings</button>
+        <button onClick={()=>setDark(d=>!d)} className="rounded-lg px-3 py-1.5 text-sm ring-1 ring-slate-300 dark:ring-slate-700">{dark?'Light mode':'Dark mode'}</button>
+      </div>
+    </header>
+    <main className="mx-auto max-w-6xl px-4 pb-16">{admin?<Admin/>:<div className="mx-auto max-w-5xl"><Quiz configured={configured} openSettings={()=>setShowSet(true)}/></div>}</main>
+  </div>;
+}
+ReactDOM.createRoot(document.getElementById('root')).render(<Boundary><App/></Boundary>);
+</script>
+</body>
+</html>
